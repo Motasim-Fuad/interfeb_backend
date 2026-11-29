@@ -591,7 +591,7 @@ def list_plms(
     if date_to:
         qset = qset.filter(models.Plm.plm_date <= date_to)
     count_query = qset
-    page = paginate(qset.order_by(models.Plm.created_at.desc()), response, limit, offset, count_query=count_query)
+    page = paginate(qset.order_by(models.Plm.updated_at.desc(), models.Plm.created_at.desc()), response, limit, offset, count_query=count_query)
     ids = [row.id for row in page.with_entities(models.Plm.id).all()]
     if not ids:
         return []

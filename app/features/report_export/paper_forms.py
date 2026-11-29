@@ -235,12 +235,15 @@ def fabric_inspection(db, plm):
                 cmds=[('VALIGN', (0, 0), (-1, -1), 'TOP')])
     story += [head]
 
-    # Roll table — one column per Dashboard defect type (plus any type only seen in data).
-    names = [t.name for t in db.query(DefectType).filter(DefectType.is_active == True).order_by(DefectType.sort_order, DefectType.name)]  # noqa: E712
-    for r in rolls:
-        for d in r.defects:
-            if d.defect_type_name and d.defect_type_name not in names:
-                names.append(d.defect_type_name)
+    # Roll table — a column only for the defect types actually found in this report, in the
+    # Dashboard's order (listing all 30+ types made the sheet unreadable).
+    found = {d.defect_type_name for r in rolls for d in r.defects
+             if d.defect_type_name and ((d.points_snapshot or 0) > 0 or (d.count or 0) > 0)}
+    order = [t.name for t in db.query(DefectType).order_by(DefectType.sort_order, DefectType.name)]
+    names = [n for n in order if n in found] + sorted(found - set(order))
+    no_defects = not names
+    if no_defects:
+        names = ['No Defect']
     h1 = ['Roll No.', 'Colour Code', 'FABRICS WIDTH', '', 'FABRICS LENGTH', '', 'FABRICS DEFECT'] + [''] * (len(names) - 1) + \
          ['Total Points', '% Points', 'Points Per Yards', 'REMARKS']
     h2 = ['', '', f'Reqr ({mu})', f'Actual ({mu})', f'Marked ({qu})', f'Actual ({qu})'] + names + ['', '', '', '']
@@ -263,8 +266,9 @@ def fabric_inspection(db, plm):
                  sums['pts'], S._fmt(overall), '', ''])
     fixed = [15, 24, 15, 15, 16, 16]
     tail = [15, 15, 15, 24]
-    dyn_w = (pw - sum(fixed + tail) * mm) / max(1, len(names))
+    dyn_w = min((pw - sum(fixed + tail) * mm) / max(1, len(names)), 24*mm)
     widths = [x*mm for x in fixed] + [dyn_w] * len(names) + [x*mm for x in tail]
+    widths[-1] += pw - sum(widths)  # few defect columns: the spare width goes to REMARKS
     d0 = 6
     spans = [('SPAN', (0, 0), (0, 1)), ('SPAN', (1, 0), (1, 1)), ('SPAN', (2, 0), (3, 0)), ('SPAN', (4, 0), (5, 0)),
              ('SPAN', (d0, 0), (d0 + len(names) - 1, 0))]
@@ -870,3 +874,56 @@ BUILDERS = {
     'shrinkage': shrinkage,
     'color-continuity': color_continuity,
 }
+
+
+# --------------------------------------------------------------------------------------------
+# Printable table (Analysis Report: Supplier / Fabric Type wise correlation report)
+# --------------------------------------------------------------------------------------------
+
+def table_report_pdf(title: str, header: list[str], rows: list[list[str]], note: str = '') -> bytes:
+    """Landscape print of a table the Dashboard already shows, so the paper copy has exactly
+    the numbers on screen. "Mill x" / "Factory x" columns get a MILL / FACTORY band on top."""
+    from io import BytesIO
+    from app.core.clock import factory_today
+
+    pw = _w(True)
+    groups, labels = [], []
+    for h in header:
+        group = next((g for g in ('Mill', 'Factory') if h.startswith(g + ' ')), '')
+        groups.append(group.upper())
+        labels.append(h[len(group) + 1:] if group else h)
+    data, spans = [], []
+    two_rows = any(groups)
+    if two_rows:
+        data.append([g if g and (i == 0 or groups[i - 1] != g) else '' for i, g in enumerate(groups)])
+        i = 0
+        while i < len(groups):
+            j = i
+            while j + 1 < len(groups) and groups[j + 1] == groups[i]:
+                j += 1
+            if groups[i]:
+                spans.append(('SPAN', (i, 0), (j, 0)))
+            else:
+                for k in range(i, j + 1):
+                    spans.append(('SPAN', (k, 0), (k, 1)))
+            i = j + 1
+        data.append([lab if groups[k] else '' for k, lab in enumerate(labels)])
+        for k, g in enumerate(groups):
+            if not g:
+                data[0][k] = labels[k]
+    else:
+        data.append(labels)
+    data += [[str(c) for c in r] for r in rows]
+    # Width by the longest single word (headers wrap between words) or cell value.
+    weights = [max(10, min(24, max(len(w) for w in (lab.split() or [''])) + 4)) for lab in labels]
+    for r in rows:
+        for k, c in enumerate(r[:len(weights)]):
+            weights[k] = max(weights[k], min(26, len(str(c)) + 4))
+    font = 6.2 if len(header) > 14 else 7.2
+    story = [_title_bar(title, pw, right=f'DATE : {S._date(factory_today())}'), Spacer(1, 2*mm)]
+    if note:
+        story += [_m(note, S.SMALL), Spacer(1, 2*mm)]
+    story += [S._table(data, widths=S._fit_col_widths(weights, pw), header_rows=2 if two_rows else 1, font=font, spans=spans)]
+    buf = BytesIO()
+    S._doc(buf, landscape_page=True).build(story)
+    return buf.getvalue()

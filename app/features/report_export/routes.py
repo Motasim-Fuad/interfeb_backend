@@ -1,6 +1,10 @@
+from typing import List
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+
+from app.core.deps import require_admin
 
 from app.core.database import get_db
 from app.core.rate_limit import rate_limiter
@@ -36,6 +40,25 @@ def analysis_pdf(
         media_type='application/pdf',
         headers={'Content-Disposition': f'inline; filename="{filename}"'},
     )
+
+
+class TablePdfIn(BaseModel):
+    title: str = Field(max_length=200)
+    note: str = Field(default='', max_length=600)
+    header: List[str] = Field(min_length=1, max_length=40)
+    rows: List[List[str]] = Field(max_length=2000)
+    filename: str = Field(default='report', max_length=80)
+
+
+@router.post('/pdf/table')
+def table_pdf(payload: TablePdfIn, _=Depends(require_admin())):
+    """Print an Analysis Report table (e.g. supplier-wise correlation) exactly as the Dashboard shows it."""
+    from app.features.report_export.paper_forms import table_report_pdf
+
+    pdf = table_report_pdf(payload.title, payload.header, payload.rows, payload.note)
+    safe = ''.join(ch if ch.isalnum() or ch in ('-', '_') else '-' for ch in payload.filename) or 'report'
+    return Response(content=pdf, media_type='application/pdf',
+                    headers={'Content-Disposition': f'inline; filename="{safe}.pdf"'})
 
 
 @router.get('/pdf/{module}/{plm_id}')

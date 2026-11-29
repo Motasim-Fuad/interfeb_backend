@@ -261,6 +261,61 @@ def preview_score(payload: schemas.PreviewIn, db: Session = Depends(get_db), _=D
     return {"percent_points": percent, "is_pass": is_pass, "individual_standard": standard}
 
 
+def _roll_queue(db: Session, *, plm_id=None, supplier_id=None, buyer_id=None, is_pass=None,
+                date_from=None, date_to=None, q=None):
+    """Inspected rolls with their PLM / consignment / supplier / buyer, filtered (no decision filter)."""
+    from app.features.store.models import FabricReceive
+
+    Roll = models.FabricInspectionRoll
+    Report = models.FabricInspectionReport
+    event_at = func.coalesce(Roll.inspected_at, Roll.created_at)
+    consignment = func.coalesce(FabricReceive.consignment, Plm.consignment)
+    query = (
+        db.query(Roll, Report.plm_id, Plm.plm_code, Plm.supplier_id, Supplier.name, Plm.buyer_id, Buyer.name, consignment)
+        .join(Report, Report.id == Roll.report_id)
+        .join(Plm, Plm.id == Report.plm_id)
+        .outerjoin(FabricReceive, FabricReceive.id == Plm.fabric_receive_id)
+        .outerjoin(Supplier, Supplier.id == Plm.supplier_id)
+        .outerjoin(Buyer, Buyer.id == Plm.buyer_id)
+    )
+    if plm_id:
+        query = query.filter(Report.plm_id == plm_id)
+    if supplier_id:
+        query = query.filter(Plm.supplier_id == supplier_id)
+    if buyer_id:
+        query = query.filter(Plm.buyer_id == buyer_id)
+    if is_pass is not None:
+        query = query.filter(Roll.is_pass.is_(is_pass))
+    if date_from:
+        query = query.filter(event_at >= datetime.combine(date_from, time.min))
+    if date_to:
+        query = query.filter(event_at <= datetime.combine(date_to, time.max))
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        query = query.filter(Roll.roll_no.ilike(like) | Plm.plm_code.ilike(like) | Roll.colour_code.ilike(like)
+                             | consignment.ilike(like) | Supplier.name.ilike(like) | Buyer.name.ilike(like))
+    return query, event_at
+
+
+@router.get("/rolls/decision-counts")
+def roll_decision_counts(
+    supplier_id: Optional[UUID] = None,
+    buyer_id: Optional[UUID] = None,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    q: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    """How many inspected rolls are pending / accepted / hold / rejected / claim (Roll Decisions tabs)."""
+    query, _ = _roll_queue(db, supplier_id=supplier_id, buyer_id=buyer_id, date_from=date_from, date_to=date_to, q=q)
+    Roll = models.FabricInspectionRoll
+    decision = func.coalesce(Roll.disposition, "pending")
+    counts = dict(query.with_entities(decision, func.count(Roll.id)).group_by(decision).all())
+    failed_pending = query.filter(func.coalesce(Roll.disposition, "pending") == "pending", Roll.is_pass.is_(False)).count()
+    keys = ("pending", "accepted", "hold", "rejected", "claim")
+    return {**{k: int(counts.get(k, 0)) for k in keys}, "all": int(sum(counts.values())), "failed_pending": failed_pending}
+
+
 @router.get("/rolls", response_model=List[schemas.RollListItem])
 def list_rolls(
     response: Response,
@@ -276,34 +331,12 @@ def list_rolls(
     offset: int = 0,
     db: Session = Depends(get_db),
 ):
-    """Flat, paginated roll list for the dashboard disposition queue."""
+    """Flat, paginated roll list for the Roll Decisions queue: most recently inspected first."""
     Roll = models.FabricInspectionRoll
-    Report = models.FabricInspectionReport
-    event_at = func.coalesce(Roll.inspected_at, Roll.created_at)
-    query = (
-        db.query(Roll, Report.plm_id, Plm.plm_code, Plm.supplier_id, Supplier.name, Plm.buyer_id, Buyer.name)
-        .join(Report, Report.id == Roll.report_id)
-        .join(Plm, Plm.id == Report.plm_id)
-        .outerjoin(Supplier, Supplier.id == Plm.supplier_id)
-        .outerjoin(Buyer, Buyer.id == Plm.buyer_id)
-    )
-    if plm_id:
-        query = query.filter(Report.plm_id == plm_id)
-    if supplier_id:
-        query = query.filter(Plm.supplier_id == supplier_id)
-    if buyer_id:
-        query = query.filter(Plm.buyer_id == buyer_id)
+    query, event_at = _roll_queue(db, plm_id=plm_id, supplier_id=supplier_id, buyer_id=buyer_id, is_pass=is_pass,
+                                  date_from=date_from, date_to=date_to, q=q)
     if disposition:
-        query = query.filter(Roll.disposition.in_([d.strip() for d in disposition.split(",") if d.strip()]))
-    if is_pass is not None:
-        query = query.filter(Roll.is_pass.is_(is_pass))
-    if date_from:
-        query = query.filter(event_at >= datetime.combine(date_from, time.min))
-    if date_to:
-        query = query.filter(event_at <= datetime.combine(date_to, time.max))
-    if q and q.strip():
-        like = f"%{q.strip()}%"
-        query = query.filter(Roll.roll_no.ilike(like) | Plm.plm_code.ilike(like) | Roll.colour_code.ilike(like))
+        query = query.filter(func.coalesce(Roll.disposition, "pending").in_([d.strip() for d in disposition.split(",") if d.strip()]))
     query = query.order_by(event_at.desc(), Roll.roll_no)
     rows = paginate(query, response, limit, offset, default=50, maximum=500).all()
     return [
@@ -312,6 +345,7 @@ def list_rolls(
             "report_id": roll.report_id,
             "plm_id": plm_id_,
             "plm_code": plm_code,
+            "consignment": consignment_,
             "supplier_id": supplier_id_,
             "supplier_name": supplier_name,
             "buyer_id": buyer_id_,
@@ -327,7 +361,7 @@ def list_rolls(
             "inspector_name": roll.inspector_name,
             "inspected_at": roll.inspected_at or roll.created_at,
         }
-        for roll, plm_id_, plm_code, supplier_id_, supplier_name, buyer_id_, buyer_name in rows
+        for roll, plm_id_, plm_code, supplier_id_, supplier_name, buyer_id_, buyer_name, consignment_ in rows
     ]
 
 

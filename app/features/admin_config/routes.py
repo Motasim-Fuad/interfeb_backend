@@ -147,7 +147,10 @@ def register_crud(prefix: str, model: Type, schema_in, schema_out):
         if supplier_id is not None and hasattr(model, "supplier_id"):
             query = query.filter(model.supplier_id == supplier_id)
         query = apply_text_search(query, model, q, ("name", "fabric_name", "fabric_code", "label", "primary_fiber", "dyeing_method"))
-        query = query.order_by(getattr(model, "sort_order", model.created_at), model.created_at)
+        if hasattr(model, "sort_order"):  # defect types / ranges keep their manual order
+            query = query.order_by(model.sort_order, model.created_at)
+        else:  # buyers, suppliers, materials...: recently added or edited first
+            query = query.order_by(model.updated_at.desc(), model.created_at.desc())
         query = apply_page(query, limit=limit, offset=offset)
         return query.all()
 

@@ -73,6 +73,7 @@ class RollListItem(BaseModel):
     report_id: UUID
     plm_id: UUID
     plm_code: str
+    consignment: Optional[str] = None
     supplier_id: Optional[UUID] = None
     supplier_name: Optional[str] = None
     buyer_id: Optional[UUID] = None

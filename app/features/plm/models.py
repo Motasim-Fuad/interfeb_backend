@@ -121,3 +121,29 @@ class InspectionSchedule(Base, BaseEntity):
     @property
     def supplier_name(self):
         return self.plm.supplier.name if self.plm and self.plm.supplier else None
+
+
+# A PLM counts as "recently updated" when its colours or planned rolls change (Dashboard lists
+# show recently updated PLMs first). One hook covers manual edits, CSV import and mill reports.
+from datetime import datetime as _dt  # noqa: E402
+
+from sqlalchemy import event as _event  # noqa: E402
+from sqlalchemy.orm import Session as _Session  # noqa: E402
+
+
+@_event.listens_for(_Session, "before_flush")
+def _touch_parent_plm(session, _ctx, _instances):
+    plm_ids = set()
+    with session.no_autoflush:
+        for obj in list(session.new) + list(session.dirty) + list(session.deleted):
+            if isinstance(obj, PlmColor) and obj.plm_id:
+                plm_ids.add(obj.plm_id)
+            elif isinstance(obj, PlmRoll) and obj.plm_color_id:
+                color = obj.plm_color or session.get(PlmColor, obj.plm_color_id)
+                if color is not None and color.plm_id:
+                    plm_ids.add(color.plm_id)
+        now = _dt.utcnow()
+        for plm_id in plm_ids:
+            plm = session.get(Plm, plm_id)
+            if plm is not None and plm not in session.deleted:
+                plm.updated_at = now

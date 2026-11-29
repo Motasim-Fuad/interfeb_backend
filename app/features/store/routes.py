@@ -233,7 +233,7 @@ def list_fabric_receives(
         query = query.filter(models.FabricReceive.supplier_id == supplier_id)
     query = apply_text_search(query, models.FabricReceive, q, ("consignment", "fabric_type", "fabric_composition", "notes"))
     query = apply_year_month(query, models.FabricReceive.received_at, year, month)
-    query = query.order_by(models.FabricReceive.created_at.desc())
+    query = query.order_by(models.FabricReceive.updated_at.desc(), models.FabricReceive.created_at.desc())
     return paginate(query, response, limit, offset).all()
 
 

@@ -215,7 +215,11 @@ def hierarchy(
     for plm, receive, buyer, supplier in records:
         party = supplier if group == "supplier" else buyer
         gid = str(party.id) if party else "none"
-        g = groups.setdefault(gid, {"id": gid, "name": party.name if party else "Unassigned", "consignments": {}})
+        g = groups.setdefault(gid, {"id": gid, "name": party.name if party else "Unassigned", "consignments": {}, "_recent": None})
+        # Latest activity: PLM / roll planning change or a 4-point roll saved in the app.
+        recent = max([d for d in (plm.updated_at, plm.created_at) if d is not None]
+                     + [fr.updated_at for fr in factory.get(plm.id, {}).values() if fr.updated_at is not None])
+        g["_recent"] = recent if g["_recent"] is None else max(g["_recent"], recent)
         cid = str(receive.id) if receive else f"plm:{plm.id}"
         c = g["consignments"].setdefault(cid, {
             "id": cid,
@@ -227,7 +231,9 @@ def hierarchy(
             "quantity_unit": (receive.quantity_unit if receive else plm.quantity_unit) or "yds",
             "measurement_unit": _unit(plm),
             "plms": [],
+            "_recent": recent,
         })
+        c["_recent"] = max(c["_recent"], recent)
         s = _summary(_plm_rolls(plm, planned.get(plm.id, []), factory.get(plm.id, {})))
         c["plms"].append({
             "id": str(plm.id),
@@ -251,16 +257,18 @@ def hierarchy(
     out = []
     for g in groups.values():
         consignments = []
-        for c in g["consignments"].values():
-            consignments.append({**c, "plm_count": len(c["plms"]), **roll_up(c["plms"])})
+        # Most recent work first: consignments (and below, suppliers/buyers) by their latest PLM change.
+        for c in sorted(g["consignments"].values(), key=lambda c: c["_recent"], reverse=True):
+            consignments.append({**{k: v for k, v in c.items() if k != "_recent"}, "plm_count": len(c["plms"]), **roll_up(c["plms"])})
         out.append({
+            "_recent": g["_recent"],
             "id": g["id"], "name": g["name"],
             "consignment_count": len(consignments),
             "plm_count": sum(c["plm_count"] for c in consignments),
             **roll_up(consignments),
             "consignments": consignments,
         })
-    out.sort(key=lambda g: g["name"].lower())
+    out.sort(key=lambda g: g.pop("_recent"), reverse=True)
     return {
         "date_from": start.isoformat() if start else None,
         "date_to": end.isoformat() if end else None,
@@ -379,3 +387,49 @@ def correlation_report(
         "date_to": end.isoformat() if end else None,
         "rows": out,
     }
+
+
+@router.get("/yearly-overview")
+def yearly_overview(
+    group: str = Query("supplier", pattern="^(supplier|buyer)$"),
+    year: Optional[int] = None,
+    db: Session = Depends(get_db),
+):
+    """One year at a glance for the Analysis tab: per supplier (or buyer) and per month, how many
+    consignments, PLMs, rolls, passed / failed / not-yet-inspected rolls and factory defect points.
+    A PLM counts in the month of its PLM date (same rule as the other Analysis reports)."""
+    year = year or factory_today().year
+    records, planned, factory, _ = _load(db, period="year", year=year, month=None, date_from=None, date_to=None,
+                                         supplier_id=None, buyer_id=None, q=None)
+
+    def blank():
+        return {"consignments": set(), "plms": 0, "rolls": 0, "passed": 0, "failed": 0, "pending": 0, "defect_points": 0.0}
+
+    parties: dict = {}
+    for plm, receive, buyer, supplier in records:
+        party = supplier if group == "supplier" else buyer
+        key = str(party.id) if party else "none"
+        p = parties.setdefault(key, {"id": party.id if party else None, "name": party.name if party else "Unassigned",
+                                     "total": blank(), "months": {m: blank() for m in range(1, 13)}})
+        rows = _plm_rolls(plm, planned.get(plm.id, []), factory.get(plm.id, {}))
+        consignment = str(receive.id) if receive else (plm.consignment or str(plm.id))
+        for bucket in (p["total"], p["months"][plm.plm_date.month]):
+            bucket["consignments"].add(consignment)
+            bucket["plms"] += 1
+            bucket["rolls"] += len(rows)
+            bucket["passed"] += sum(1 for r in rows if r["factory_pass"] is True)
+            bucket["failed"] += sum(1 for r in rows if r["factory_pass"] is False)
+            bucket["pending"] += sum(1 for r in rows if not r["inspected"])
+            bucket["defect_points"] += sum(r["factory_points"] or 0 for r in rows if r["inspected"])
+
+    def out(b):
+        judged = b["passed"] + b["failed"]
+        return {"consignments": len(b["consignments"]), "plms": b["plms"], "rolls": b["rolls"], "passed": b["passed"],
+                "failed": b["failed"], "pending": b["pending"], "defect_points": round(b["defect_points"], 2),
+                "pass_rate": round(b["passed"] * 100 / judged, 1) if judged else None}
+
+    result = [{"id": p["id"], "name": p["name"], "total": out(p["total"]),
+               "months": [{"month": m, **out(b)} for m, b in p["months"].items()]}
+              for p in parties.values()]
+    result.sort(key=lambda p: (-p["total"]["rolls"], p["name"].lower()))
+    return {"group": group, "year": year, "parties": result}

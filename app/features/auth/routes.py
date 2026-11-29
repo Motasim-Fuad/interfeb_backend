@@ -94,7 +94,7 @@ def create_access_code(
 
 @router.get("/access-codes", response_model=List[schemas.AccessCodeOut])
 def list_access_codes(db: Session = Depends(get_db), admin: CurrentUser = Depends(require_admin())):
-    return db.query(models.AccessCode).order_by(models.AccessCode.created_at.desc()).all()
+    return db.query(models.AccessCode).order_by(models.AccessCode.updated_at.desc(), models.AccessCode.created_at.desc()).all()
 
 
 @router.delete("/access-codes/{code_id}", status_code=status.HTTP_204_NO_CONTENT)
